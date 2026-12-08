@@ -24,7 +24,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::io::RawFd;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use std::sync::Mutex;
-#[cfg(feature = "sev_snp")]
+#[cfg(any(feature = "sev_snp", feature = "tdx"))]
 use std::sync::OnceLock;
 #[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +41,7 @@ use igvm::snp_defs::{SevSelector, SevVmsa};
 use kvm_bindings::fam_wrappers::KvmIrqRouting;
 use kvm_bindings::kvm_create_guest_memfd;
 use kvm_ioctls::{NoDatamatch, VcpuFd, VmFd};
-#[cfg(feature = "sev_snp")]
+#[cfg(any(feature = "sev_snp", feature = "tdx"))]
 use log::debug;
 #[cfg(target_arch = "x86_64")]
 use log::warn;
@@ -279,13 +279,21 @@ const KVM_X86_TDX_VM: u64 = 2;
 #[cfg(feature = "tdx")]
 const KVM_EXIT_TDX: u32 = 40;
 #[cfg(feature = "tdx")]
+const KVM_EXIT_TDX_VMCALL: u32 = 1;
+#[cfg(feature = "tdx")]
+const TDG_VP_VMCALL_MAP_GPA: u64 = 0x10001;
+#[cfg(feature = "tdx")]
 const TDG_VP_VMCALL_GET_QUOTE: u64 = 0x10002;
+#[cfg(feature = "tdx")]
+const TDG_VP_VMCALL_REPORT_FATAL_ERROR: u64 = 0x10003;
 #[cfg(feature = "tdx")]
 const TDG_VP_VMCALL_SETUP_EVENT_NOTIFY_INTERRUPT: u64 = 0x10004;
 #[cfg(feature = "tdx")]
 const TDG_VP_VMCALL_SUCCESS: u64 = 0;
 #[cfg(feature = "tdx")]
 const TDG_VP_VMCALL_INVALID_OPERAND: u64 = 0x8000000000000000;
+#[cfg(feature = "tdx")]
+const TDG_VP_VMCALL_ALIGN_ERROR: u64 = 0x8000000000000002;
 #[cfg(feature = "tdx")]
 const TDX_PAGE_SIZE: u64 = 4096;
 
@@ -681,13 +689,13 @@ struct KvmDirtyLogSlot {
 }
 
 struct KvmMemorySlot {
-    #[cfg_attr(not(feature = "sev_snp"), expect(dead_code))]
+    #[cfg_attr(not(any(feature = "sev_snp", feature = "tdx")), expect(dead_code))]
     guest_memfd: OwnedFd,
-    #[cfg_attr(not(feature = "sev_snp"), expect(dead_code))]
+    #[cfg_attr(not(any(feature = "sev_snp", feature = "tdx")), expect(dead_code))]
     guest_phys_addr: u64,
-    #[cfg_attr(not(feature = "sev_snp"), expect(dead_code))]
+    #[cfg_attr(not(any(feature = "sev_snp", feature = "tdx")), expect(dead_code))]
     memory_size: u64,
-    #[cfg_attr(not(feature = "sev_snp"), expect(dead_code))]
+    #[cfg_attr(not(any(feature = "sev_snp", feature = "tdx")), expect(dead_code))]
     userspace_addr: u64,
 }
 
@@ -702,8 +710,11 @@ pub struct KvmVm {
     snp_guest_policy: OnceLock<u64>,
     dirty_log_slots: RwLock<HashMap<u32, KvmDirtyLogSlot>>,
     memory_slots: Option<Arc<RwLock<HashMap<u32, KvmMemorySlot>>>>,
-    #[cfg(feature = "sev_snp")]
+    #[cfg(any(feature = "sev_snp", feature = "tdx"))]
     memory_conversion_handler: Arc<OnceLock<Arc<dyn vm::MemoryConversionHandler>>>,
+    /// TDX: GPA shared bit (set by tdx_init)
+    #[cfg(feature = "tdx")]
+    tdx_shared_mask: OnceLock<u64>,
 }
 
 impl KvmVm {
@@ -1014,10 +1025,12 @@ impl vm::Vm for KvmVm {
             has_xcrs: self.check_extension(Cap::Xcrs),
             #[cfg(any(feature = "sev_snp", feature = "tdx"))]
             vm_fd: Arc::clone(&self.fd),
-            #[cfg(feature = "sev_snp")]
+            #[cfg(any(feature = "sev_snp", feature = "tdx"))]
             memory_slots: self.memory_slots.clone(),
-            #[cfg(feature = "sev_snp")]
+            #[cfg(any(feature = "sev_snp", feature = "tdx"))]
             memory_conversion_handler: Arc::clone(&self.memory_conversion_handler),
+            #[cfg(feature = "tdx")]
+            tdx_shared_mask: self.tdx_shared_mask.get().copied().unwrap_or(0),
         };
         Ok(Box::new(vcpu))
     }
@@ -1572,6 +1585,16 @@ impl vm::Vm for KvmVm {
             data.cpuid_entries[i] = (*e).into();
         }
 
+        // The GPA width (and thus the shared bit) is derived by KVM from
+        // CPUID.0x80000008:EAX[7:0] (max physical address bits).
+        let max_pa = cpuid
+            .iter()
+            .find(|e| e.function == 0x8000_0008)
+            .map_or(36, |e| e.eax & 0xff);
+        let shared_mask = if max_pa > 48 { 1u64 << 51 } else { 1u64 << 47 };
+        let _ = self.tdx_shared_mask.set(shared_mask);
+        log::info!("TDX: max_pa {max_pa}, shared GPA bit {shared_mask:#x}");
+
         loop {
             match tdx_command(
                 self.fd.as_raw_fd(),
@@ -1848,8 +1871,10 @@ impl hypervisor::Hypervisor for KvmHypervisor {
                 #[cfg(feature = "sev_snp")]
                 snp_guest_policy: OnceLock::new(),
                 memory_slots,
-                #[cfg(feature = "sev_snp")]
+                #[cfg(any(feature = "sev_snp", feature = "tdx"))]
                 memory_conversion_handler: Arc::new(OnceLock::new()),
+                #[cfg(feature = "tdx")]
+                tdx_shared_mask: OnceLock::new(),
             }))
         }
 
@@ -1996,14 +2021,17 @@ pub struct KvmVcpu {
     has_xcrs: bool,
     #[cfg(any(feature = "sev_snp", feature = "tdx"))]
     vm_fd: Arc<VmFd>,
-    #[cfg(feature = "sev_snp")]
+    #[cfg(any(feature = "sev_snp", feature = "tdx"))]
     memory_slots: Option<Arc<RwLock<HashMap<u32, KvmMemorySlot>>>>,
-    #[cfg(feature = "sev_snp")]
+    #[cfg(any(feature = "sev_snp", feature = "tdx"))]
     memory_conversion_handler: Arc<OnceLock<Arc<dyn vm::MemoryConversionHandler>>>,
+    #[cfg(feature = "tdx")]
+    tdx_shared_mask: u64,
 }
 
-#[cfg(feature = "sev_snp")]
+#[cfg(any(feature = "sev_snp", feature = "tdx"))]
 impl KvmVcpu {
+    #[cfg(feature = "sev_snp")]
     fn validate_gpa_range(&self, gpa: u64, num_pages: u64) -> cpu::Result<u64> {
         if let Some(size) = num_pages.checked_mul(PAGE_SIZE_4K)
             && size != 0
@@ -2124,6 +2152,134 @@ impl KvmVcpu {
                     io::Error::last_os_error()
                 );
             }
+        }
+    }
+}
+
+#[cfg(feature = "tdx")]
+impl KvmVcpu {
+    fn tdx_vmcall(&mut self) -> &mut KvmTdxExitVmcall {
+        let kvm_run = self.fd.get_kvm_run();
+        // SAFETY: only called on KVM_EXIT_TDX, for which the kvm_run exit
+        // union holds a struct kvm_tdx_exit.
+        unsafe {
+            &mut (*((&raw mut kvm_run.__bindgen_anon_1).cast::<KvmTdxExit>()))
+                .u
+                .vmcall
+        }
+    }
+
+    /// Bytes of `[gpa, gpa + size)` backed by guest RAM (guest_memfd slots).
+    fn tdx_ram_overlap(&self, gpa: u64, size: u64) -> u64 {
+        let Some(slots) = &self.memory_slots else {
+            return 0;
+        };
+        let end = gpa.saturating_add(size);
+        slots
+            .read()
+            .unwrap()
+            .values()
+            .map(|slot| {
+                let start = gpa.max(slot.guest_phys_addr);
+                let slot_end = slot.guest_phys_addr.saturating_add(slot.memory_size);
+                end.min(slot_end).saturating_sub(start)
+            })
+            .sum()
+    }
+
+    /// Convert `[gpa, gpa + size)` between private and shared, then release
+    /// the now stale backing on the other side.
+    fn tdx_convert_memory(&self, gpa: u64, size: u64, to_private: bool) -> cpu::Result<()> {
+        debug!("TDX convert gpa={gpa:#x} size={size:#x} to_private={to_private}");
+        self.vm_fd
+            .set_memory_attributes(kvm_memory_attributes {
+                address: gpa,
+                size,
+                attributes: if to_private {
+                    KVM_MEMORY_ATTRIBUTE_PRIVATE as u64
+                } else {
+                    0
+                },
+                flags: 0,
+            })
+            .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()))?;
+
+        if to_private {
+            Self::discard_shared_mapping(&self.memory_slots, gpa, size);
+        } else {
+            Self::punch_holes_in_guest_memfd(&self.memory_slots, gpa, size);
+        }
+        if let Some(handler) = self.memory_conversion_handler.get() {
+            handler
+                .handle_conversion(gpa, size, !to_private)
+                .map_err(cpu::HypervisorCpuError::RunVcpu)?;
+        }
+        Ok(())
+    }
+
+    /// Handle a KVM_EXIT_TDX. TDG.VP.VMCALL<MapGPA> and <ReportFatalError>
+    /// are handled here, the remaining ones are forwarded to the VMM.
+    fn handle_tdx_exit(&mut self) -> cpu::Result<cpu::VmExit> {
+        let kvm_run = self.fd.get_kvm_run();
+        // SAFETY: exit reason is KVM_EXIT_TDX, the union holds a kvm_tdx_exit.
+        let exit_type =
+            unsafe { (*((&raw const kvm_run.__bindgen_anon_1).cast::<KvmTdxExit>())).type_ };
+        if exit_type != KVM_EXIT_TDX_VMCALL {
+            return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                "Unknown KVM_EXIT_TDX type {exit_type}"
+            )));
+        }
+
+        let shared_mask = self.tdx_shared_mask;
+        let vmcall = *self.tdx_vmcall();
+        if vmcall.type_ != 0 {
+            self.tdx_vmcall().status_code = TDG_VP_VMCALL_INVALID_OPERAND;
+            return Ok(cpu::VmExit::Ignore);
+        }
+
+        match vmcall.subfunction {
+            TDG_VP_VMCALL_MAP_GPA => {
+                let raw_gpa = vmcall.in_r12;
+                let size = vmcall.in_r13;
+                let to_private = raw_gpa & shared_mask == 0;
+                let gpa = raw_gpa & !shared_mask;
+
+                let status = if gpa % TDX_PAGE_SIZE != 0 || size % TDX_PAGE_SIZE != 0 {
+                    TDG_VP_VMCALL_ALIGN_ERROR
+                } else if size == 0 || gpa.checked_add(size).is_none() {
+                    TDG_VP_VMCALL_INVALID_OPERAND
+                } else if self.tdx_ram_overlap(gpa, size) == 0 {
+                    // Not guest RAM (e.g. MMIO): sharing is a no-op, private
+                    // conversion is impossible without guest_memfd backing.
+                    if to_private {
+                        warn!("TDX MapGPA to private on non-RAM gpa={gpa:#x} size={size:#x}");
+                        TDG_VP_VMCALL_INVALID_OPERAND
+                    } else {
+                        TDG_VP_VMCALL_SUCCESS
+                    }
+                } else {
+                    match self.tdx_convert_memory(gpa, size, to_private) {
+                        Ok(()) => TDG_VP_VMCALL_SUCCESS,
+                        Err(e) => {
+                            error!("TDX MapGPA gpa={raw_gpa:#x} size={size:#x} failed: {e}");
+                            TDG_VP_VMCALL_INVALID_OPERAND
+                        }
+                    }
+                };
+
+                let vmcall = self.tdx_vmcall();
+                vmcall.status_code = status;
+                if status != TDG_VP_VMCALL_SUCCESS {
+                    vmcall.out_r11 = raw_gpa;
+                }
+                Ok(cpu::VmExit::Ignore)
+            }
+            TDG_VP_VMCALL_REPORT_FATAL_ERROR => Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                "TD guest reported fatal error: error_code={:#x} gpa={:#x}",
+                vmcall.in_r12,
+                vmcall.in_r13
+            ))),
+            _ => Ok(cpu::VmExit::Tdx),
         }
     }
 }
@@ -2760,7 +2916,7 @@ impl cpu::Vcpu for KvmVcpu {
                 }
                 VcpuExit::Hyperv => Ok(cpu::VmExit::Hyperv),
                 #[cfg(feature = "tdx")]
-                VcpuExit::Unsupported(KVM_EXIT_TDX) => Ok(cpu::VmExit::Tdx),
+                VcpuExit::Unsupported(KVM_EXIT_TDX) => self.handle_tdx_exit(),
                 VcpuExit::Debug(_) => Ok(cpu::VmExit::Debug),
                 #[cfg(feature = "sev_snp")]
                 VcpuExit::Hypercall(hypercall) => {
@@ -2821,7 +2977,7 @@ impl cpu::Vcpu for KvmVcpu {
                     }
                 }
 
-                #[cfg(feature = "sev_snp")]
+                #[cfg(any(feature = "sev_snp", feature = "tdx"))]
                 VcpuExit::MemoryFault { flags, gpa, size } => {
                     debug!("VcpuExit::MemoryFault: flags={flags:#x}, gpa={gpa:#x}, size={size:#x}");
 
@@ -3728,13 +3884,7 @@ impl cpu::Vcpu for KvmVcpu {
     ///
     #[cfg(feature = "tdx")]
     fn get_tdx_exit_details(&mut self) -> cpu::Result<TdxExitDetails> {
-        let kvm_run = self.fd.get_kvm_run();
-        // SAFETY: accessing a union field in a valid structure
-        let tdx_vmcall = unsafe {
-            &mut (*((&raw mut kvm_run.__bindgen_anon_1).cast::<KvmTdxExit>()))
-                .u
-                .vmcall
-        };
+        let tdx_vmcall = self.tdx_vmcall();
 
         tdx_vmcall.status_code = TDG_VP_VMCALL_INVALID_OPERAND;
 
@@ -3756,15 +3906,7 @@ impl cpu::Vcpu for KvmVcpu {
     ///
     #[cfg(feature = "tdx")]
     fn set_tdx_status(&mut self, status: TdxExitStatus) {
-        let kvm_run = self.fd.get_kvm_run();
-        // SAFETY: accessing a union field in a valid structure
-        let tdx_vmcall = unsafe {
-            &mut (*((&raw mut kvm_run.__bindgen_anon_1).cast::<KvmTdxExit>()))
-                .u
-                .vmcall
-        };
-
-        tdx_vmcall.status_code = match status {
+        self.tdx_vmcall().status_code = match status {
             TdxExitStatus::Success => TDG_VP_VMCALL_SUCCESS,
             TdxExitStatus::InvalidOperand => TDG_VP_VMCALL_INVALID_OPERAND,
         };
