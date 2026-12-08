@@ -2672,7 +2672,14 @@ impl Vm {
         let mut hob = TdHob::start(hob_offset.unwrap());
 
         let mut sorted_sections = sections.to_vec();
-        sorted_sections.retain(|section| matches!(section.r#type, TdvfSectionType::TempMem));
+        // TD_HOB and TEMP_MEM are added (accepted) by the VMM before the TD
+        // starts, so they must not be reported as unaccepted memory.
+        sorted_sections.retain(|section| {
+            matches!(
+                section.r#type,
+                TdvfSectionType::TempMem | TdvfSectionType::TdHob
+            )
+        });
 
         sorted_sections.sort_by_key(|section| section.address);
         sorted_sections.reverse();
