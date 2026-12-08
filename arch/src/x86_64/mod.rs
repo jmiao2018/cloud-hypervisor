@@ -72,19 +72,6 @@ const CACHE_CORE_IDS_SHIFT: u32 = 26;
 const CACHE_CORE_IDS_MASK: u32 = 0x3f;
 
 // KVM feature bits
-#[cfg(feature = "tdx")]
-const KVM_FEATURE_CLOCKSOURCE_BIT: u8 = 0;
-#[cfg(feature = "tdx")]
-const KVM_FEATURE_CLOCKSOURCE2_BIT: u8 = 3;
-#[cfg(feature = "tdx")]
-const KVM_FEATURE_CLOCKSOURCE_STABLE_BIT: u8 = 24;
-#[cfg(feature = "tdx")]
-const KVM_FEATURE_ASYNC_PF_BIT: u8 = 4;
-#[cfg(feature = "tdx")]
-const KVM_FEATURE_ASYNC_PF_VMEXIT_BIT: u8 = 10;
-#[cfg(feature = "tdx")]
-const KVM_FEATURE_STEAL_TIME_BIT: u8 = 5;
-
 const KVM_FEATURE_MSI_EXT_DEST_ID: u8 = 15;
 
 pub const _NSIG: i32 = 65;
@@ -962,15 +949,18 @@ fn required_common_cpuid_updates(
                 // device interrupts to cpus with APIC IDs > 254 without interrupt remapping.
                 entry.eax |= 1 << KVM_FEATURE_MSI_EXT_DEST_ID;
 
-                // These features are not supported by TDX
+                // Only expose the KVM PV features usable by a TD, as qemu-tdx
+                // (TDX_SUPPORTED_KVM_FEATURES; poll-control left off like
+                // qemu's default CPU model, its MSR is not handled for TDs).
                 #[cfg(feature = "tdx")]
                 if config.tdx {
-                    entry.eax &= !((1 << KVM_FEATURE_CLOCKSOURCE_BIT)
-                        | (1 << KVM_FEATURE_CLOCKSOURCE2_BIT)
-                        | (1 << KVM_FEATURE_CLOCKSOURCE_STABLE_BIT)
-                        | (1 << KVM_FEATURE_ASYNC_PF_BIT)
-                        | (1 << KVM_FEATURE_ASYNC_PF_VMEXIT_BIT)
-                        | (1 << KVM_FEATURE_STEAL_TIME_BIT));
+                    const TDX_SUPPORTED_KVM_FEATURES: u32 = (1 << 1) // NOP_IO_DELAY
+                        | (1 << 7) // PV_UNHALT
+                        | (1 << 9) // PV_TLB_FLUSH
+                        | (1 << 11) // PV_SEND_IPI
+                        | (1 << 13) // PV_SCHED_YIELD
+                        | (1 << KVM_FEATURE_MSI_EXT_DEST_ID);
+                    entry.eax &= TDX_SUPPORTED_KVM_FEATURES;
                 }
             }
             _ => {}
