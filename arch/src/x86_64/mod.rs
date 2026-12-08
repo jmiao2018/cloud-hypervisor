@@ -1042,6 +1042,22 @@ fn required_common_cpuid_updates(
     cpuid
 }
 
+/// CPUID for KVM_TDX_INIT_VM. KVM rejects a later per-vCPU KVM_SET_CPUID2
+/// whose TDX-configurable bits (e.g. cache/topology leaves) differ from the
+/// INIT_VM ones, so apply the same topology update as `configure_vcpu`.
+#[cfg(feature = "tdx")]
+pub fn tdx_vm_cpuid(
+    cpuid: &[CpuIdEntry],
+    topology: (u16, u16, u16, u16),
+    cpu_vendor: CpuVendor,
+) -> Vec<CpuIdEntry> {
+    let mut cpuid = cpuid.to_vec();
+    update_cpuid_topology(
+        &mut cpuid, topology.0, topology.1, topology.2, topology.3, cpu_vendor, 0,
+    );
+    cpuid
+}
+
 #[cfg(feature = "tdx")]
 fn common_cpuid_tdx_configuration(
     cpuid: &mut [CpuIdEntry],
@@ -1082,6 +1098,7 @@ pub fn configure_vcpu(
     topology: (u16, u16, u16, u16),
     nested: bool,
     setup_registers: bool,
+    #[cfg(feature = "tdx")] tdx: bool,
 ) -> super::Result<()> {
     let x2apic_id = get_x2apic_id(id, Some(topology));
 
@@ -1149,6 +1166,13 @@ pub fn configure_vcpu(
 
     if kvm_hyperv {
         vcpu.enable_hyperv_synic().unwrap();
+    }
+
+    // TD vCPU register/MSR/LAPIC state is owned by the TDX module and is
+    // initialized by KVM_TDX_INIT_VCPU.
+    #[cfg(feature = "tdx")]
+    if tdx {
+        return Ok(());
     }
 
     regs::setup_msrs(vcpu).map_err(Error::MsrsConfiguration)?;

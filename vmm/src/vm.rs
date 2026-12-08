@@ -840,7 +840,7 @@ impl Vm {
         cpu_manager: &Arc<Mutex<cpu::CpuManager>>,
     ) -> Result<()> {
         if config.lock().unwrap().is_tdx_enabled() {
-            let cpuid = cpu_manager.lock().unwrap().common_cpuid();
+            let cpuid = cpu_manager.lock().unwrap().tdx_vm_cpuid();
             let max_vcpus = cpu_manager.lock().unwrap().max_vcpus();
             vm.tdx_init(&cpuid, max_vcpus)
                 .map_err(Error::InitializeTdxVm)?;

@@ -547,6 +547,7 @@ impl Vcpu {
         #[cfg(target_arch = "x86_64")] topology: (u16, u16, u16, u16),
         #[cfg(target_arch = "x86_64")] nested: bool,
         #[cfg(feature = "igvm")] igvm_enabled: bool,
+        #[cfg(feature = "tdx")] tdx_enabled: bool,
     ) -> Result<()> {
         #[cfg(target_arch = "aarch64")]
         self.finalize(&[])?;
@@ -578,6 +579,8 @@ impl Vcpu {
                 topology,
                 nested,
                 setup_registers,
+                #[cfg(feature = "tdx")]
+                tdx_enabled,
             )
             .map_err(Error::VcpuConfiguration)?;
         }
@@ -793,6 +796,8 @@ pub struct CpuManager {
     core_scheduling_group_leader: Arc<AtomicI32>,
     #[cfg(feature = "igvm")]
     igvm_enabled: bool,
+    #[cfg(feature = "tdx")]
+    tdx_enabled: bool,
 }
 
 /// State of the core scheduling group leader election for VM-wide cookie
@@ -1031,6 +1036,8 @@ impl CpuManager {
             )),
             #[cfg(feature = "igvm")]
             igvm_enabled,
+            #[cfg(feature = "tdx")]
+            tdx_enabled,
         })))
     }
 
@@ -1088,24 +1095,7 @@ impl CpuManager {
         assert!(!self.cpuid.is_empty());
 
         #[cfg(target_arch = "x86_64")]
-        let topology = self.config.topology.clone().map_or_else(
-            || {
-                (
-                    1_u16,
-                    u16::try_from(self.boot_vcpus()).unwrap(),
-                    1_u16,
-                    1_u16,
-                )
-            },
-            |t| {
-                (
-                    t.threads_per_core,
-                    t.cores_per_die,
-                    t.dies_per_package,
-                    t.packages,
-                )
-            },
-        );
+        let topology = self.topology();
         #[cfg(target_arch = "x86_64")]
         vcpu.configure(
             boot_setup,
@@ -1115,6 +1105,8 @@ impl CpuManager {
             self.config.nested,
             #[cfg(feature = "igvm")]
             self.igvm_enabled,
+            #[cfg(feature = "tdx")]
+            self.tdx_enabled,
         )?;
 
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -1766,6 +1758,38 @@ impl CpuManager {
     pub fn common_cpuid(&self) -> Vec<CpuIdEntry> {
         assert!(!self.cpuid.is_empty());
         self.cpuid.clone()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn topology(&self) -> (u16, u16, u16, u16) {
+        self.config.topology.clone().map_or_else(
+            || {
+                (
+                    1_u16,
+                    u16::try_from(self.boot_vcpus()).unwrap(),
+                    1_u16,
+                    1_u16,
+                )
+            },
+            |t| {
+                (
+                    t.threads_per_core,
+                    t.cores_per_die,
+                    t.dies_per_package,
+                    t.packages,
+                )
+            },
+        )
+    }
+
+    /// CPUID to pass to KVM_TDX_INIT_VM
+    #[cfg(feature = "tdx")]
+    pub fn tdx_vm_cpuid(&self) -> Vec<CpuIdEntry> {
+        arch::x86_64::tdx_vm_cpuid(
+            &self.common_cpuid(),
+            self.topology(),
+            self.hypervisor.get_cpu_vendor(),
+        )
     }
 
     /// Locks the vCPU states and calls [`Self::active_vcpus`].
