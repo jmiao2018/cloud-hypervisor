@@ -442,21 +442,6 @@ pub trait Vm: Send + Sync + Any {
     fn tdx_finalize(&self) -> Result<()> {
         unimplemented!()
     }
-    #[cfg(feature = "tdx")]
-    /// Initialize a TDX memory region for this VM
-    ///
-    /// # Safety
-    ///
-    /// `_host_address` must be valid for `_size` bytes
-    unsafe fn tdx_init_memory_region(
-        &self,
-        _host_address: *mut u8,
-        _guest_address: u64,
-        _size: usize,
-        _measure: bool,
-    ) -> Result<()> {
-        unimplemented!()
-    }
     /// Downcast to the underlying hypervisor VM type
     fn as_any(&self) -> &dyn Any;
     /// Import the isolated pages

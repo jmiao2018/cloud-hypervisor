@@ -297,7 +297,7 @@ pub enum Error {
 
     #[cfg(feature = "tdx")]
     #[error("Error enabling TDX memory region")]
-    InitializeTdxMemoryRegion(#[source] hypervisor::HypervisorVmError),
+    InitializeTdxMemoryRegion(#[source] hypervisor::HypervisorCpuError),
 
     #[cfg(feature = "tdx")]
     #[error("Error finalizing TDX VM")]
@@ -2735,12 +2735,15 @@ impl Vm {
     fn init_tdx_memory(&mut self, sections: &[arch::x86_64::tdx::TdvfSection]) -> Result<()> {
         let guest_memory = self.memory_manager.lock().as_ref().unwrap().guest_memory();
         let mem = guest_memory.memory();
+        // KVM_MEMORY_MAPPING is a vCPU ioctl, any vCPU of the TD will do.
+        let vcpu = self.cpu_manager.lock().unwrap().vcpus()[0].clone();
+        let vcpu = vcpu.lock().unwrap();
 
         for section in sections {
             let size = section.size.try_into().unwrap();
             // SAFETY: get_host_address_range does proper bounds checking
             unsafe {
-                self.vm.tdx_init_memory_region(
+                vcpu.hypervisor_vcpu().tdx_init_memory_region(
                     virtio_devices::get_host_address_range(
                         &*mem,
                         GuestAddress(section.address),
@@ -2749,8 +2752,8 @@ impl Vm {
                     .unwrap(),
                     section.address,
                     size,
-                    /* TDVF_SECTION_ATTRIBUTES_EXTENDMR */
-                    section.attributes == 1,
+                    /* TDVF_SECTION_ATTRIBUTES_MR_EXTEND */
+                    section.attributes & 1 != 0,
                 )
             }
             .map_err(Error::InitializeTdxMemoryRegion)?;

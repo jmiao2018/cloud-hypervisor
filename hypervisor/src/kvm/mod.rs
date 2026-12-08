@@ -22,8 +22,6 @@ use std::os::raw;
 use std::os::unix::io::AsRawFd;
 #[cfg(feature = "tdx")]
 use std::os::unix::io::RawFd;
-#[cfg(feature = "tdx")]
-use std::ptr;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use std::sync::Mutex;
 #[cfg(feature = "sev_snp")]
@@ -134,6 +132,8 @@ use kvm_bindings::{
     KVM_REG_ARM64_SYSREG_OP2_MASK, KVM_REG_SIZE_U32, KVM_REG_SIZE_U64, KVM_REG_SIZE_U128, kvm_regs,
     user_pt_regs,
 };
+#[cfg(feature = "tdx")]
+use kvm_bindings::{KVM_MEMORY_ATTRIBUTE_PRIVATE, KVMIO, kvm_memory_attributes};
 #[cfg(target_arch = "riscv64")]
 use kvm_bindings::{KVM_REG_RISCV_CORE, KVM_REG_RISCV_TIMER, kvm_riscv_core};
 #[cfg(target_arch = "x86_64")]
@@ -141,8 +141,6 @@ use kvm_bindings::{
     KVM_STATE_NESTED_FORMAT_SVM, KVM_STATE_NESTED_FORMAT_VMX, KVM_STATE_NESTED_GIF_SET,
     kvm_nested_state,
 };
-#[cfg(feature = "tdx")]
-use kvm_bindings::{KVM_X86_SW_PROTECTED_VM, KVMIO};
 #[cfg(target_arch = "x86_64")]
 use kvm_bindings::{Xsave as xsave2, kvm_xsave2};
 pub use kvm_ioctls::{self, Cap, Kvm, VcpuExit};
@@ -154,7 +152,10 @@ use vmm_sys_util::ioctl::ioctl_with_ref;
 #[cfg(target_arch = "x86_64")]
 use vmm_sys_util::{fam::FamStruct, ioctl_io_nr, ioctl_iow_nr};
 #[cfg(feature = "tdx")]
-use vmm_sys_util::{ioctl::ioctl_with_val, ioctl_iowr_nr};
+use vmm_sys_util::{
+    ioctl::{ioctl_with_mut_ref, ioctl_with_val},
+    ioctl_iowr_nr,
+};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::RegList;
@@ -271,8 +272,12 @@ fn make_segment(sev_selector: SevSelector) -> Segment {
     }
 }
 
+// TDX uAPI of the host kernel (OLK-6.6 TDX backport, guest_memfd based):
+// see arch/x86/include/uapi/asm/kvm.h and include/uapi/linux/kvm.h.
 #[cfg(feature = "tdx")]
-const KVM_EXIT_TDX: u32 = 50;
+const KVM_X86_TDX_VM: u64 = 2;
+#[cfg(feature = "tdx")]
+const KVM_EXIT_TDX: u32 = 40;
 #[cfg(feature = "tdx")]
 const TDG_VP_VMCALL_GET_QUOTE: u64 = 0x10002;
 #[cfg(feature = "tdx")]
@@ -281,18 +286,34 @@ const TDG_VP_VMCALL_SETUP_EVENT_NOTIFY_INTERRUPT: u64 = 0x10004;
 const TDG_VP_VMCALL_SUCCESS: u64 = 0;
 #[cfg(feature = "tdx")]
 const TDG_VP_VMCALL_INVALID_OPERAND: u64 = 0x8000000000000000;
+#[cfg(feature = "tdx")]
+const TDX_PAGE_SIZE: u64 = 4096;
 
 #[cfg(feature = "tdx")]
 ioctl_iowr_nr!(KVM_MEMORY_ENCRYPT_OP, KVMIO, 0xba, raw::c_ulong);
+#[cfg(feature = "tdx")]
+ioctl_iowr_nr!(KVM_MEMORY_MAPPING, KVMIO, 0xd5, KvmMemoryMapping);
 
 #[cfg(feature = "tdx")]
 #[repr(u32)]
+#[derive(Clone, Copy)]
 enum TdxCommand {
     Capabilities = 0,
-    InitVm,
-    InitVcpu,
-    InitMemRegion,
-    Finalize,
+    InitVm = 1,
+    InitVcpu = 2,
+    ExtendMemory = 3,
+    Finalize = 4,
+}
+
+/// struct kvm_memory_mapping
+#[cfg(feature = "tdx")]
+#[repr(C)]
+#[derive(Debug, Default)]
+struct KvmMemoryMapping {
+    base_gfn: u64,
+    nr_pages: u64,
+    flags: u64,
+    source: u64,
 }
 
 #[cfg(feature = "tdx")]
@@ -308,7 +329,7 @@ pub enum TdxExitStatus {
 }
 
 #[cfg(feature = "tdx")]
-const TDX_MAX_NR_CPUID_CONFIGS: usize = 6;
+const TDX_MAX_NR_CPUID_CONFIGS: usize = 128;
 
 #[cfg(feature = "tdx")]
 #[repr(C)]
@@ -324,18 +345,48 @@ pub struct TdxCpuidConfig {
 
 #[cfg(feature = "tdx")]
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TdxCapabilities {
     pub attrs_fixed0: u64,
     pub attrs_fixed1: u64,
     pub xfam_fixed0: u64,
     pub xfam_fixed1: u64,
-    pub nr_cpuid_configs: u32,
+    pub supported_gpaw: u32,
     pub padding: u32,
+    pub reserved: [u64; 251],
+    pub nr_cpuid_configs: u32,
     pub cpuid_configs: [TdxCpuidConfig; TDX_MAX_NR_CPUID_CONFIGS],
 }
 
 #[cfg(feature = "tdx")]
+impl Default for TdxCapabilities {
+    fn default() -> Self {
+        // SAFETY: plain-old-data structure, all-zero is a valid value.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// struct kvm_tdx_init_vm followed by the cpuid entries (8KiB + entries)
+#[cfg(feature = "tdx")]
+#[repr(C)]
+struct TdxInitVm {
+    attributes: u64,
+    mrconfigid: [u64; 6],
+    mrowner: [u64; 6],
+    mrownerconfig: [u64; 6],
+    reserved: [u64; 1004],
+    cpuid_nent: u32,
+    cpuid_padding: u32,
+    cpuid_entries: [kvm_bindings::kvm_cpuid_entry2; 256],
+}
+
+#[cfg(feature = "tdx")]
+const _: () = assert!(std::mem::offset_of!(TdxInitVm, cpuid_entries) == 8192);
+#[cfg(feature = "tdx")]
+const _: () = assert!(std::mem::offset_of!(TdxCapabilities, cpuid_configs) == 2052);
+
+#[cfg(feature = "tdx")]
+#[repr(C)]
 #[derive(Copy, Clone)]
 pub struct KvmTdxExit {
     pub type_: u32,
@@ -354,9 +405,9 @@ pub union KvmTdxExitU {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, PartialEq)]
 pub struct KvmTdxExitVmcall {
+    pub reg_mask: u64,
     pub type_: u64,
     pub subfunction: u64,
-    pub reg_mask: u64,
     pub in_r12: u64,
     pub in_r13: u64,
     pub in_r14: u64,
@@ -961,7 +1012,7 @@ impl vm::Vm for KvmVm {
             xsave_size,
             #[cfg(target_arch = "x86_64")]
             has_xcrs: self.check_extension(Cap::Xcrs),
-            #[cfg(feature = "sev_snp")]
+            #[cfg(any(feature = "sev_snp", feature = "tdx"))]
             vm_fd: Arc::clone(&self.fd),
             #[cfg(feature = "sev_snp")]
             memory_slots: self.memory_slots.clone(),
@@ -1207,7 +1258,7 @@ impl vm::Vm for KvmVm {
                 .map_err(|e| vm::HypervisorVmError::CreateUserMemory(e.into()))?;
         }
 
-        #[cfg(feature = "sev_snp")]
+        #[cfg(any(feature = "sev_snp", feature = "tdx"))]
         if visibility == vm::MemoryVisibility::Private && self.memory_slots.is_some() {
             self.fd
                 .set_memory_attributes(kvm_memory_attributes {
@@ -1495,43 +1546,42 @@ impl vm::Vm for KvmVm {
     ///
     #[cfg(feature = "tdx")]
     fn tdx_init(&self, cpuid: &[CpuIdEntry], max_vcpus: u32) -> vm::Result<()> {
-        const TDX_ATTR_SEPT_VE_DISABLE: usize = 28;
+        const TDX_ATTR_SEPT_VE_DISABLE: u64 = 1 << 28;
 
-        let mut cpuid: Vec<kvm_bindings::kvm_cpuid_entry2> =
-            cpuid.iter().map(|e| (*e).into()).collect();
-        cpuid.resize(256, kvm_bindings::kvm_cpuid_entry2::default());
-
-        #[repr(C)]
-        struct TdxInitVm {
-            attributes: u64,
-            max_vcpus: u32,
-            padding: u32,
-            mrconfigid: [u64; 6],
-            mrowner: [u64; 6],
-            mrownerconfig: [u64; 6],
-            cpuid_nent: u32,
-            cpuid_padding: u32,
-            cpuid_entries: [kvm_bindings::kvm_cpuid_entry2; 256],
+        if cpuid.len() > 256 {
+            return Err(vm::HypervisorVmError::InitializeTdx(io::Error::other(
+                "too many CPUID entries for KVM_TDX_INIT_VM",
+            )));
         }
-        let data = TdxInitVm {
-            attributes: 1 << TDX_ATTR_SEPT_VE_DISABLE,
-            max_vcpus,
-            padding: 0,
-            mrconfigid: [0; 6],
-            mrowner: [0; 6],
-            mrownerconfig: [0; 6],
-            cpuid_nent: cpuid.len() as u32,
-            cpuid_padding: 0,
-            cpuid_entries: cpuid.as_slice().try_into().unwrap(),
-        };
 
-        tdx_command(
-            &self.fd.as_raw_fd(),
-            TdxCommand::InitVm,
-            0,
-            (&raw const data).cast(),
-        )
-        .map_err(vm::HypervisorVmError::InitializeTdx)
+        // The TD's max vCPUs is taken from KVM_CAP_MAX_VCPUS at INIT_VM time.
+        let cap = kvm_enable_cap {
+            cap: kvm_bindings::KVM_CAP_MAX_VCPUS,
+            args: [max_vcpus as u64, 0, 0, 0],
+            ..Default::default()
+        };
+        self.fd
+            .enable_cap(&cap)
+            .map_err(|e| vm::HypervisorVmError::InitializeTdx(e.errno_to_io()))?;
+
+        // SAFETY: plain-old-data structure, all-zero is a valid value.
+        let mut data: Box<TdxInitVm> = Box::new(unsafe { std::mem::zeroed() });
+        data.attributes = TDX_ATTR_SEPT_VE_DISABLE;
+        data.cpuid_nent = cpuid.len() as u32;
+        for (i, e) in cpuid.iter().enumerate() {
+            data.cpuid_entries[i] = (*e).into();
+        }
+
+        loop {
+            match tdx_command(
+                self.fd.as_raw_fd(),
+                TdxCommand::InitVm,
+                &raw mut *data as u64,
+            ) {
+                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => continue,
+                r => return r.map_err(vm::HypervisorVmError::InitializeTdx),
+            }
+        }
     }
 
     ///
@@ -1539,42 +1589,8 @@ impl vm::Vm for KvmVm {
     ///
     #[cfg(feature = "tdx")]
     fn tdx_finalize(&self) -> vm::Result<()> {
-        tdx_command(&self.fd.as_raw_fd(), TdxCommand::Finalize, 0, ptr::null())
+        tdx_command(self.fd.as_raw_fd(), TdxCommand::Finalize, 0)
             .map_err(vm::HypervisorVmError::FinalizeTdx)
-    }
-
-    /// Initialize memory regions for the TDX VM
-    ///
-    /// # Safety
-    ///
-    /// `host_address` must be valid for `size` bytes
-    #[cfg(feature = "tdx")]
-    unsafe fn tdx_init_memory_region(
-        &self,
-        host_address: *mut u8,
-        guest_address: u64,
-        size: usize,
-        measure: bool,
-    ) -> vm::Result<()> {
-        #[repr(C)]
-        struct TdxInitMemRegion {
-            host_address: u64,
-            guest_address: u64,
-            pages: u64,
-        }
-        let data = TdxInitMemRegion {
-            host_address: host_address as _,
-            guest_address,
-            pages: (size / 4096).try_into().unwrap(),
-        };
-
-        tdx_command(
-            &self.fd.as_raw_fd(),
-            TdxCommand::InitMemRegion,
-            u32::from(measure),
-            (&raw const data).cast(),
-        )
-        .map_err(vm::HypervisorVmError::InitMemRegionTdx)
     }
 
     /// Downcast to the underlying KvmVm type
@@ -1584,33 +1600,45 @@ impl vm::Vm for KvmVm {
 }
 
 #[cfg(feature = "tdx")]
-fn tdx_command(
-    fd: &RawFd,
-    command: TdxCommand,
-    flags: u32,
-    data: *const libc::c_void,
-) -> io::Result<()> {
+trait ErrnoToIo {
+    fn errno_to_io(&self) -> io::Error;
+}
+
+#[cfg(feature = "tdx")]
+impl ErrnoToIo for errno::Error {
+    fn errno_to_io(&self) -> io::Error {
+        io::Error::from_raw_os_error(self.errno())
+    }
+}
+
+/// Issue a KVM_MEMORY_ENCRYPT_OP (struct kvm_tdx_cmd) on a VM or vCPU fd.
+#[cfg(feature = "tdx")]
+fn tdx_command(fd: RawFd, command: TdxCommand, data: u64) -> io::Result<()> {
     #[repr(C)]
-    struct TdxIoctlCmd {
-        command: TdxCommand,
+    struct KvmTdxCmd {
+        id: u32,
         flags: u32,
         data: u64,
         error: u64,
-        unused: u64,
     }
-    let cmd = TdxIoctlCmd {
-        command,
-        flags,
-        data: data as _,
+    let mut cmd = KvmTdxCmd {
+        id: command as u32,
+        flags: 0,
+        data,
         error: 0,
-        unused: 0,
     };
     // SAFETY: FFI call. All input parameters are valid.
-    let ret =
-        unsafe { ioctl_with_val(fd, KVM_MEMORY_ENCRYPT_OP(), &raw const cmd as raw::c_ulong) };
+    let ret = unsafe { ioctl_with_val(&fd, KVM_MEMORY_ENCRYPT_OP(), &raw mut cmd as raw::c_ulong) };
 
     if ret < 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        if cmd.error != 0 {
+            error!(
+                "TDX command {} failed: {err}, TDX error {:#x}",
+                command as u32, cmd.error
+            );
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -1736,7 +1764,7 @@ impl hypervisor::Hypervisor for KvmHypervisor {
 
             #[cfg(feature = "tdx")]
             if _config.tdx_enabled {
-                vm_type = KVM_X86_SW_PROTECTED_VM.into();
+                vm_type = KVM_X86_TDX_VM;
             }
         }
 
@@ -1775,6 +1803,16 @@ impl hypervisor::Hypervisor for KvmHypervisor {
             let mut memory_slots = None;
             #[cfg(feature = "sev_snp")]
             if _config.sev_snp_enabled && fd.check_extension(Cap::GuestMemfd) {
+                memory_slots = Some(Arc::new(RwLock::new(HashMap::new())));
+            }
+            // TDX private memory must be backed by guest_memfd.
+            #[cfg(feature = "tdx")]
+            if _config.tdx_enabled {
+                if !fd.check_extension(Cap::GuestMemfd) {
+                    return Err(hypervisor::HypervisorError::VmCreate(anyhow!(
+                        "TDX requires KVM guest_memfd support"
+                    )));
+                }
                 memory_slots = Some(Arc::new(RwLock::new(HashMap::new())));
             }
 
@@ -1899,20 +1937,26 @@ impl hypervisor::Hypervisor for KvmHypervisor {
     ///
     #[cfg(feature = "tdx")]
     fn tdx_capabilities(&self) -> hypervisor::Result<TdxCapabilities> {
-        let data = TdxCapabilities {
+        let mut data = Box::new(TdxCapabilities {
             nr_cpuid_configs: TDX_MAX_NR_CPUID_CONFIGS as u32,
             ..Default::default()
-        };
+        });
+
+        // KVM_TDX_CAPABILITIES is a VM ioctl on this kernel: query it through a
+        // short-lived TD VM.
+        let vm = self
+            .kvm
+            .create_vm_with_type(KVM_X86_TDX_VM)
+            .map_err(|e| hypervisor::HypervisorError::TdxCapabilities(e.into()))?;
 
         tdx_command(
-            &self.kvm.as_raw_fd(),
+            vm.as_raw_fd(),
             TdxCommand::Capabilities,
-            0,
-            (&raw const data).cast(),
+            &raw mut *data as u64,
         )
         .map_err(|e| hypervisor::HypervisorError::TdxCapabilities(e.into()))?;
 
-        Ok(data)
+        Ok(*data)
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1950,7 +1994,7 @@ pub struct KvmVcpu {
     xsave_size: i32,
     #[cfg(target_arch = "x86_64")]
     has_xcrs: bool,
-    #[cfg(feature = "sev_snp")]
+    #[cfg(any(feature = "sev_snp", feature = "tdx"))]
     vm_fd: Arc<VmFd>,
     #[cfg(feature = "sev_snp")]
     memory_slots: Option<Arc<RwLock<HashMap<u32, KvmMemorySlot>>>>,
@@ -3610,13 +3654,66 @@ impl cpu::Vcpu for KvmVcpu {
     ///
     #[cfg(feature = "tdx")]
     fn tdx_init(&self, hob_address: u64) -> cpu::Result<()> {
-        // On 32-bit, the next cast would clobber the high 32 bits.
-        #[cfg(not(target_pointer_width = "64"))]
-        compile_error!("32-bit TDX not supported");
-        let hob_address = hob_address as *const _;
-
-        tdx_command(&self.fd.as_raw_fd(), TdxCommand::InitVcpu, 0, hob_address)
+        // KVM_TDX_INIT_VCPU: `data` is passed to the guest in RCX (TD HOB).
+        tdx_command(self.fd.as_raw_fd(), TdxCommand::InitVcpu, hob_address)
             .map_err(cpu::HypervisorCpuError::InitializeTdx)
+    }
+
+    ///
+    /// Add initial private memory to the TD (TDH.MEM.PAGE.ADD) by copying
+    /// from `host_address`, optionally extending the TD measurement.
+    ///
+    #[cfg(feature = "tdx")]
+    unsafe fn tdx_init_memory_region(
+        &self,
+        host_address: *mut u8,
+        guest_address: u64,
+        size: usize,
+        measure: bool,
+    ) -> cpu::Result<()> {
+        let nr_pages = (size as u64).div_ceil(TDX_PAGE_SIZE);
+        let mut mapping = KvmMemoryMapping {
+            base_gfn: guest_address / TDX_PAGE_SIZE,
+            nr_pages,
+            flags: 0,
+            source: host_address as u64,
+        };
+        loop {
+            // SAFETY: FFI call, `mapping` is valid and `source` points to
+            // `size` readable bytes per the caller contract.
+            let ret = unsafe { ioctl_with_mut_ref(&self.fd, KVM_MEMORY_MAPPING(), &mut mapping) };
+            if ret == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EAGAIN) {
+                error!("KVM_MEMORY_MAPPING failed: {mapping:x?}: {err}");
+                return Err(cpu::HypervisorCpuError::InitializeTdx(err));
+            }
+        }
+
+        if measure {
+            let mut mapping = KvmMemoryMapping {
+                base_gfn: guest_address / TDX_PAGE_SIZE,
+                nr_pages,
+                flags: 0,
+                source: 0,
+            };
+            loop {
+                match tdx_command(
+                    self.vm_fd.as_raw_fd(),
+                    TdxCommand::ExtendMemory,
+                    &raw mut mapping as u64,
+                ) {
+                    Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => continue,
+                    r => {
+                        r.map_err(cpu::HypervisorCpuError::InitializeTdx)?;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     ///

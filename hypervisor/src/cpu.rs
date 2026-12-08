@@ -566,6 +566,22 @@ pub trait Vcpu: Send + Sync {
         unimplemented!()
     }
     ///
+    /// Add initial (measured) private memory to a TD through this vCPU
+    ///
+    /// # Safety
+    ///
+    /// `_host_address` must be valid for `_size` bytes
+    #[cfg(feature = "tdx")]
+    unsafe fn tdx_init_memory_region(
+        &self,
+        _host_address: *mut u8,
+        _guest_address: u64,
+        _size: usize,
+        _measure: bool,
+    ) -> Result<()> {
+        unimplemented!()
+    }
+    ///
     /// Set the "immediate_exit" state
     ///
     fn set_immediate_exit(&mut self, _exit: bool) {}
