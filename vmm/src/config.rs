@@ -3443,12 +3443,23 @@ impl VmConfig {
         }
 
         // Is the payload configuration bootable?
-        self.payload
-            .as_mut()
-            .ok_or(ValidationError::PayloadError(
-                PayloadConfigError::MissingBootitem,
-            ))?
-            .validate()?;
+        let payload = self.payload.as_mut().ok_or(ValidationError::PayloadError(
+            PayloadConfigError::MissingBootitem,
+        ))?;
+        match payload.validate() {
+            // A TD firmware such as td-shim loads the kernel and cmdline from
+            // its TDX metadata Payload/PayloadParam sections, so firmware plus
+            // kernel is valid for TDX even without fw_cfg.
+            #[cfg(feature = "tdx")]
+            Err(PayloadConfigError::FirmwarePlusOtherPayloads)
+                if self.platform.as_ref().is_some_and(|p| p.tdx) =>
+            {
+                if payload.initramfs.is_some() {
+                    warn!("Ignoring initramfs parameter, not supported for TD payloads");
+                }
+            }
+            r => r?,
+        }
 
         #[cfg(feature = "tdx")]
         {
