@@ -2096,8 +2096,18 @@ impl DeviceManager {
             .allocate_platform_mmio_addresses(None, acpi::GED_DEVICE_ACPI_SIZE as u64, None)
             .ok_or(DeviceManagerError::AllocateMmioAddress)?;
 
+        // VMGenID is a host-shared RAM page outside the TD's private/HOB
+        // memory map; like qemu-tdx (q35 without vmgenid), skip it for TDX.
         #[cfg(not(target_arch = "riscv64"))]
-        self.add_vmgenid_device()?;
+        {
+            #[cfg(feature = "tdx")]
+            let add_vmgenid = !self.config.lock().unwrap().is_tdx_enabled();
+            #[cfg(not(feature = "tdx"))]
+            let add_vmgenid = true;
+            if add_vmgenid {
+                self.add_vmgenid_device()?;
+            }
+        }
 
         let ged_device = Arc::new(Mutex::new(devices::AcpiGedDevice::new(
             interrupt_group,
