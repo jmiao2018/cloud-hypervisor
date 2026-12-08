@@ -264,10 +264,12 @@ pub enum PayloadImageType {
     RawVmLinux,
 }
 
+/// Payload Info GUID HOB data, as defined in the td-shim specification.
 #[repr(C, packed)]
 #[derive(Copy, Clone, Default, Debug)]
 pub struct PayloadInfo {
     pub image_type: PayloadImageType,
+    pub reserved: u32,
     pub entry_point: u64,
 }
 
